@@ -63,7 +63,6 @@
         #ffffff 20px
       );
     }
-    /* Custom scrollbar */
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-track { background: #e2e8f0; }
     ::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 999px; }
@@ -86,16 +85,12 @@
   <script>
     // ==========================================
     // BREWVENT 2026 - WINTER SNOW & HOLLY EDITION
-    // Features:
-    // - 9-Digit Code + Party Name Match-Lock Security
-    // - Individual "Clear This Day" Button
-    // - iOS-Safe Native Confirmation Modals
-    // - Real-time Cloud Room Sync (JSONBlob / npoint fallback + LocalStorage)
+    // CORS-Enabled Deterministic Cloud Sync (ntfy.sh topic stream)
     // ==========================================
 
-    const SYNC_API = 'https://jsonblob.com/api/jsonBlob';
-    const STORAGE_KEY = 'brewvent_2026_winter_session';
-    const REGISTRY_KEY = 'brewvent_2026_room_registry';
+    const CLOUD_HOST = 'https://ntfy.sh';
+    const STORAGE_KEY = 'brewvent_2026_winter_v2_session';
+    const CACHE_PREFIX = 'brewvent_2026_room_cache_';
 
     const FLAVOR_TAGS = [
       'Hoppy & Piney', 'Citrus & Tropical', 'Rich & Malty',
@@ -110,19 +105,18 @@
     ];
 
     let state = {
-      screen: 'welcome', // 'welcome' | 'calendar'
-      tab: 'doors',      // 'doors' | 'leaderboard' | 'stats'
+      screen: 'welcome',
+      tab: 'doors',
       nickname: '',
       roomCode: '',
       roomName: '',
-      blobId: null,
       selectedDay: null,
-      syncStatus: 'idle', // 'idle' | 'syncing' | 'live' | 'error'
+      syncStatus: 'idle', // 'idle' | 'syncing' | 'live' | 'offline'
       data: {
         roomCode: '',
         roomName: '',
-        createdAt: null,
-        doors: {} // { "1": { beerName, brewery, style, abv, openedBy, ratings: { "Gerard": { stars, tags, note, updatedAt } } } }
+        updatedAt: 0,
+        doors: {}
       }
     };
 
@@ -174,90 +168,86 @@
         .replace(/'/g, '&#039;');
     }
 
-    // --- Cloud & Local Sync Engine ---
-    // Encodes roomCode + roomName deterministically into a cloud lookup key via local registry + URL hash/blobId
-    function getLocalRegistry() {
+    // Deterministic Match-Lock Topic ID derived from BOTH 9-digit code AND normalized room name
+    // Anyone missing either piece cannot read or write to this exact cloud channel
+    async function computeMatchLockTopic(code, name) {
+      const raw = `brewvent2026::${code.trim()}::${normalizeText(name)}`;
+      const msgBuffer = new TextEncoder().encode(raw);
+      const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer);
+      const hashArray = Array.from(new Uint8Array(hashBuffer));
+      const hex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+      return `bv26_${hex.slice(0, 32)}`;
+    }
+
+    function saveLocalRoomCache(code, name, data) {
+      const key = `${CACHE_PREFIX}${code}::${normalizeText(name)}`;
+      localStorage.setItem(key, JSON.stringify(data));
+    }
+
+    function loadLocalRoomCache(code, name) {
+      const key = `${CACHE_PREFIX}${code}::${normalizeText(name)}`;
       try {
-        return JSON.parse(localStorage.getItem(REGISTRY_KEY) || '{}');
+        return JSON.parse(localStorage.getItem(key) || 'null');
       } catch {
-        return {};
+        return null;
       }
     }
 
-    function saveToLocalRegistry(code, name, blobId, data) {
-      const reg = getLocalRegistry();
-      const key = `${code}::${normalizeText(name)}`;
-      reg[key] = { code, name, blobId, data, updatedAt: Date.now() };
-      localStorage.setItem(REGISTRY_KEY, JSON.stringify(reg));
-    }
-
-    async function createCloudRoom(roomCode, roomName) {
-      const initialData = {
-        roomCode,
-        roomName: roomName.trim(),
-        createdAt: new Date().toISOString(),
-        doors: {}
-      };
-
-      let blobId = null;
+    // --- CORS-Open Cloud Sync (Works natively on GitHub Pages + iOS Safari) ---
+    async function fetchCloudRoom(code, name) {
       try {
-        const res = await fetch(SYNC_API, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-          },
-          body: JSON.stringify(initialData)
+        const topic = await computeMatchLockTopic(code, name);
+        const res = await fetch(`${CLOUD_HOST}/${topic}/json?poll=1&since=all`, {
+          cache: 'no-store'
         });
-        if (res.ok) {
-          const locationHeader = res.headers.get('Location') || res.headers.get('X-jsonblob');
-          if (locationHeader) {
-            blobId = locationHeader.split('/').pop();
-          }
-        }
-      } catch (e) {
-        console.warn('Cloud POST fallback to local mode:', e);
-      }
+        if (!res.ok) return null;
+        const text = await res.text();
+        if (!text.trim()) return null;
 
-      saveToLocalRegistry(roomCode, roomName, blobId, initialData);
-      return { blobId, data: initialData };
+        const lines = text.trim().split('\n');
+        let latestPayload = null;
+
+        for (const line of lines) {
+          try {
+            const msg = JSON.parse(line);
+            if (msg.event === 'message' && msg.message) {
+              const parsed = JSON.parse(msg.message);
+              if (
+                parsed &&
+                parsed.roomCode === code &&
+                normalizeText(parsed.roomName) === normalizeText(name)
+              ) {
+                if (!latestPayload || (parsed.updatedAt || 0) >= (latestPayload.updatedAt || 0)) {
+                  latestPayload = parsed;
+                }
+              }
+            }
+          } catch {}
+        }
+        return latestPayload;
+      } catch (e) {
+        console.warn('Cloud read error:', e);
+        return null;
+      }
     }
 
-    async function fetchCloudRoom(blobId) {
-      if (!blobId) return null;
-      try {
-        const res = await fetch(`${SYNC_API}/${blobId}`, {
-          headers: { 'Accept': 'application/json' }
-        });
-        if (res.ok) {
-          return await res.json();
-        }
-      } catch (e) {
-        console.warn('Cloud GET error:', e);
-      }
-      return null;
-    }
+    async function pushCloudRoom(data) {
+      data.updatedAt = Date.now();
+      saveLocalRoomCache(data.roomCode, data.roomName, data);
 
-    async function pushCloudRoom(blobId, data) {
-      saveToLocalRegistry(data.roomCode, data.roomName, blobId, data);
-      if (!blobId) {
-        state.syncStatus = 'live';
-        return;
-      }
       state.syncStatus = 'syncing';
       renderHeaderStatus();
+
       try {
-        const res = await fetch(`${SYNC_API}/${blobId}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-          },
+        const topic = await computeMatchLockTopic(data.roomCode, data.roomName);
+        const res = await fetch(`${CLOUD_HOST}/${topic}`, {
+          method: 'POST',
           body: JSON.stringify(data)
         });
-        state.syncStatus = res.ok ? 'live' : 'error';
+        state.syncStatus = res.ok ? 'live' : 'offline';
       } catch (e) {
-        state.syncStatus = 'error';
+        console.warn('Cloud push error:', e);
+        state.syncStatus = 'offline';
       }
       renderHeaderStatus();
     }
@@ -266,8 +256,7 @@
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         nickname: state.nickname,
         roomCode: state.roomCode,
-        roomName: state.roomName,
-        blobId: state.blobId
+        roomName: state.roomName
       }));
     }
 
@@ -281,24 +270,39 @@
 
     function startPolling() {
       if (pollInterval) clearInterval(pollInterval);
-      if (!state.blobId) return;
       pollInterval = setInterval(async () => {
-        const remote = await fetchCloudRoom(state.blobId);
-        if (remote && remote.doors) {
-          // Verify Match-Lock integrity
-          if (
-            remote.roomCode === state.roomCode &&
-            normalizeText(remote.roomName) === normalizeText(state.roomName)
-          ) {
+        if (state.screen !== 'calendar') return;
+        const remote = await fetchCloudRoom(state.roomCode, state.roomName);
+        if (remote) {
+          state.syncStatus = 'live';
+          if ((remote.updatedAt || 0) > (state.data.updatedAt || 0)) {
             state.data = remote;
-            saveToLocalRegistry(state.roomCode, state.roomName, state.blobId, remote);
-            state.syncStatus = 'live';
-            if (state.screen === 'calendar' && !state.selectedDay) {
+            saveLocalRoomCache(state.roomCode, state.roomName, remote);
+            if (!state.selectedDay) {
               render();
             }
+          } else {
+            renderHeaderStatus();
           }
         }
-      }, 6000);
+      }, 4000);
+    }
+
+    async function manualRefreshSync() {
+      state.syncStatus = 'syncing';
+      renderHeaderStatus();
+      const remote = await fetchCloudRoom(state.roomCode, state.roomName);
+      if (remote) {
+        state.data = remote;
+        saveLocalRoomCache(state.roomCode, state.roomName, remote);
+        state.syncStatus = 'live';
+        render();
+        showToast('Synced latest group updates!');
+      } else {
+        state.syncStatus = 'live';
+        renderHeaderStatus();
+        showToast('Calendar is up to date');
+      }
     }
 
     // --- URL Invite Link Parsing ---
@@ -306,9 +310,8 @@
       const params = new URLSearchParams(window.location.search);
       const code = params.get('code');
       const name = params.get('name');
-      const blob = params.get('b');
       if (code && name) {
-        return { code, name, blobId: blob || null };
+        return { code, name };
       }
       return null;
     }
@@ -322,10 +325,8 @@
       } catch {}
 
       if (invite) {
-        // Pre-fill welcome screen with invite credentials so user only enters nickname
         state.roomCode = invite.code;
         state.roomName = invite.name;
-        state.blobId = invite.blobId;
         if (saved && saved.nickname) state.nickname = saved.nickname;
         state.screen = 'welcome';
         render();
@@ -336,25 +337,21 @@
         state.nickname = saved.nickname;
         state.roomCode = saved.roomCode;
         state.roomName = saved.roomName;
-        state.blobId = saved.blobId;
 
-        const reg = getLocalRegistry();
-        const key = `${saved.roomCode}::${normalizeText(saved.roomName)}`;
-        if (reg[key] && reg[key].data) {
-          state.data = reg[key].data;
-        } else {
-          state.data = { roomCode: saved.roomCode, roomName: saved.roomName, doors: {} };
-        }
-
-        if (state.blobId) {
-          const remote = await fetchCloudRoom(state.blobId);
-          if (remote && remote.roomCode === state.roomCode && normalizeText(remote.roomName) === normalizeText(state.roomName)) {
-            state.data = remote;
-            state.syncStatus = 'live';
-          }
-        }
+        const cached = loadLocalRoomCache(saved.roomCode, saved.roomName);
+        state.data = cached || { roomCode: saved.roomCode, roomName: saved.roomName, updatedAt: 0, doors: {} };
         state.screen = 'calendar';
+        render();
+
+        const remote = await fetchCloudRoom(saved.roomCode, saved.roomName);
+        if (remote && (remote.updatedAt || 0) >= (state.data.updatedAt || 0)) {
+          state.data = remote;
+          saveLocalRoomCache(saved.roomCode, saved.roomName, remote);
+        }
+        state.syncStatus = 'live';
         startPolling();
+        render();
+        return;
       }
 
       render();
@@ -371,7 +368,7 @@
         return;
       }
       if (!partyName) {
-        showToast('Please enter a Party / Group Name to lock your room');
+        showToast('Please enter a Room Name to lock your calendar');
         return;
       }
 
@@ -381,21 +378,26 @@
       lucide.createIcons();
 
       const newCode = generate9DigitCode();
-      const { blobId, data } = await createCloudRoom(newCode, partyName);
+      const initialData = {
+        roomCode: newCode,
+        roomName: partyName,
+        updatedAt: Date.now(),
+        doors: {}
+      };
 
       state.nickname = nick;
       state.roomCode = newCode;
       state.roomName = partyName;
-      state.blobId = blobId;
-      state.data = data;
-      state.syncStatus = 'live';
+      state.data = initialData;
+
+      await pushCloudRoom(initialData);
       state.screen = 'calendar';
       state.tab = 'doors';
 
       saveSession();
       startPolling();
       render();
-      showToast(`Room "${partyName}" locked with 9-digit code!`);
+      showToast(`Room "${partyName}" locked & live!`);
     }
 
     async function handleJoinRoom(e) {
@@ -403,7 +405,6 @@
       const nick = document.getElementById('input-nickname').value.trim();
       const code = document.getElementById('input-join-code').value.trim();
       const partyName = document.getElementById('input-join-name').value.trim();
-      const inviteBlob = document.getElementById('input-join-blob')?.value.trim() || state.blobId;
 
       if (!nick) {
         showToast('Please enter your Taproom Nickname');
@@ -414,93 +415,53 @@
         return;
       }
       if (!partyName) {
-        showToast('Enter the exact Party / Room Name to unlock');
+        showToast('Enter the exact Room Name to unlock');
         return;
       }
 
       const btn = document.getElementById('btn-join-submit');
       btn.disabled = true;
-      btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Verifying Match-Lock...`;
+      btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Unlocking Cloud Room...`;
       lucide.createIcons();
 
-      // 1. Check cloud if blobId is present (from invite link or previous session)
-      let matchedData = null;
-      let resolvedBlobId = inviteBlob;
+      // Fetch from deterministic Match-Lock cloud stream
+      const remote = await fetchCloudRoom(code, partyName);
+      const cached = loadLocalRoomCache(code, partyName);
 
-      const reg = getLocalRegistry();
-      const regKey = `${code}::${normalizeText(partyName)}`;
-      if (!resolvedBlobId && reg[regKey]?.blobId) {
-        resolvedBlobId = reg[regKey].blobId;
+      if (!remote && !cached) {
+        btn.disabled = false;
+        btn.innerHTML = `<i data-lucide="key-round" class="w-4 h-4"></i> Unlock & Enter Taproom`;
+        lucide.createIcons();
+        openModal(`
+          <div class="text-center">
+            <div class="w-12 h-12 rounded-full bg-berry-500/10 text-berry-600 flex items-center justify-center mx-auto mb-3">
+              <i data-lucide="shield-alert" class="w-6 h-6"></i>
+            </div>
+            <h3 class="font-serif text-xl font-bold text-slate-900">Room Not Found / Match Failed</h3>
+            <p class="text-sm text-slate-600 mt-2">
+              No room matched that exact <strong>9-Digit Code</strong> and <strong>Room Name</strong>. Check spelling and numbers, or ask the host for the Invite Link.
+            </p>
+            <button onclick="closeModal()" class="mt-5 w-full py-3 rounded-xl bg-berry-600 text-white font-bold text-sm hover:bg-berry-700">
+              Try Again
+            </button>
+          </div>
+        `);
+        return;
       }
 
-      if (resolvedBlobId) {
-        const remote = await fetchCloudRoom(resolvedBlobId);
-        if (remote) {
-          // Strict Match-Lock Verification: BOTH 9-digit code AND Room Name must match!
-          if (
-            remote.roomCode === code &&
-            normalizeText(remote.roomName) === normalizeText(partyName)
-          ) {
-            matchedData = remote;
-          } else {
-            btn.disabled = false;
-            btn.innerHTML = `<i data-lucide="key-round" class="w-4 h-4"></i> Unlock & Enter Taproom`;
-            lucide.createIcons();
-            openModal(`
-              <div class="text-center">
-                <div class="w-12 h-12 rounded-full bg-berry-500/10 text-berry-600 flex items-center justify-center mx-auto mb-3">
-                  <i data-lucide="shield-alert" class="w-6 h-6"></i>
-                </div>
-                <h3 class="font-serif text-xl font-bold text-slate-900">Match-Lock Failed</h3>
-                <p class="text-sm text-slate-600 mt-2">
-                  The <strong>9-Digit Code</strong> and <strong>Room Name</strong> did not match. Both must be exact to unlock this calendar.
-                </p>
-                <button onclick="closeModal()" class="mt-5 w-full py-3 rounded-xl bg-berry-600 text-white font-bold text-sm hover:bg-berry-700">
-                  Try Again
-                </button>
-              </div>
-            `);
-            return;
-          }
-        }
-      }
-
-      // 2. Fallback to local registry match if offline/same-device
-      if (!matchedData) {
-        if (reg[regKey] && reg[regKey].data) {
-          matchedData = reg[regKey].data;
-        } else {
-          // Check if code exists under a DIFFERENT name locally -> block!
-          const codeExistsWithOtherName = Object.values(reg).some(
-            r => r.code === code && normalizeText(r.name) !== normalizeText(partyName)
-          );
-          if (codeExistsWithOtherName) {
-            btn.disabled = false;
-            btn.innerHTML = `<i data-lucide="key-round" class="w-4 h-4"></i> Unlock & Enter Taproom`;
-            lucide.createIcons();
-            showToast('Access Denied: Room Name does not match this 9-digit code');
-            return;
-          }
-
-          // Otherwise initialize synchronized room slot for this exact pair
-          const created = await createCloudRoom(code, partyName);
-          resolvedBlobId = created.blobId;
-          matchedData = created.data;
-        }
-      }
+      const bestData = (remote && (!cached || (remote.updatedAt || 0) >= (cached.updatedAt || 0)))
+        ? remote
+        : cached;
 
       state.nickname = nick;
       state.roomCode = code;
-      state.roomName = matchedData.roomName || partyName;
-      state.blobId = resolvedBlobId;
-      state.data = matchedData;
-      state.syncStatus = 'live';
+      state.roomName = bestData.roomName || partyName;
+      state.data = bestData;
+      state.syncStatus = remote ? 'live' : 'offline';
       state.screen = 'calendar';
       state.tab = 'doors';
 
-      // Clean URL query params after successful join
       window.history.replaceState({}, document.title, window.location.pathname);
-
       saveSession();
       startPolling();
       render();
@@ -513,16 +474,9 @@
       const url = new URL(base);
       url.searchParams.set('code', state.roomCode);
       url.searchParams.set('name', state.roomName);
-      if (state.blobId) url.searchParams.set('b', state.blobId);
-
-      const inviteText = `🎄 Join our BrewVent 2026 Beer Advent Calendar!\n\nRoom Name: ${state.roomName}\n9-Digit Code: ${state.roomCode}\n\nDirect Unlock Link:\n${url.toString()}`;
 
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(url.toString()).then(() => {
-          showToast('Direct Match-Lock Invite Link copied!');
-        }).catch(() => fallbackCopy(url.toString()));
-      } else {
-        fallbackCopy(url.toString());
+        navigator.clipboard.writeText(url.toString()).catch(() => {});
       }
 
       openModal(`
@@ -537,7 +491,7 @@
           </div>
           <h3 class="font-serif text-xl font-bold text-slate-900">Invite Your Group</h3>
           <p class="text-xs text-slate-600 mt-1">
-            Random visitors cannot enter without <strong>both</strong> your 9-digit code and exact Room Name.
+            Both the direct link and manual entry connect to the exact same live cloud room.
           </p>
 
           <div class="mt-4 bg-snow-100 border border-slate-200 rounded-2xl p-3.5 space-y-2 text-sm">
@@ -628,12 +582,11 @@
       closeModal();
       state.data.doors = {};
       state.selectedDay = null;
-      await pushCloudRoom(state.blobId, state.data);
+      await pushCloudRoom(state.data);
       render();
       showToast('All 24 doors reset to sealed!');
     }
 
-    // --- NEW FEATURE: Clear Single Day Button ---
     function confirmClearSingleDay(dayNum) {
       openModal(`
         <div class="text-center">
@@ -660,7 +613,7 @@
       closeModal();
       delete state.data.doors[String(dayNum)];
       state.selectedDay = null;
-      await pushCloudRoom(state.blobId, state.data);
+      await pushCloudRoom(state.data);
       render();
       showToast(`Day ${dayNum} cleared and re-sealed!`);
     }
@@ -671,7 +624,6 @@
       const door = state.data.doors[String(dayNum)];
 
       if (!door) {
-        // Unwrap Mystery Beer Form
         openModal(`
           <div>
             <div class="flex items-center justify-between mb-3">
@@ -684,7 +636,7 @@
             </div>
             <h3 class="font-serif text-2xl font-bold text-slate-900">Unwrap Day ${dayNum}</h3>
             <p class="text-xs text-slate-500 mt-1">
-              You're the first to open Door #${dayNum}! Enter the beer details so everyone in <strong>${escapeHtml(state.roomName)}</strong> sees it live.
+              Enter the beer details so everyone in <strong>${escapeHtml(state.roomName)}</strong> sees it live.
             </p>
 
             <form onsubmit="handleRevealBeer(event, ${dayNum})" class="mt-4 space-y-3">
@@ -717,7 +669,6 @@
         return;
       }
 
-      // Already Revealed: Show Beer Details, Ratings, User Review Form, AND "Clear This Day" Button
       const ratingsObj = door.ratings || {};
       const myRating = ratingsObj[state.nickname] || { stars: 5, tags: [], note: '' };
       const allRatings = Object.entries(ratingsObj);
@@ -743,7 +694,6 @@
             Unwrapped by ${escapeHtml(door.openedBy || 'Group')}
           </p>
 
-          <!-- Group Score Banner -->
           <div class="mt-3 bg-snow-100 border border-slate-200 rounded-2xl p-3 flex items-center justify-between">
             <div>
               <div class="text-[11px] font-bold uppercase text-slate-500">Group Average</div>
@@ -758,7 +708,6 @@
             </button>
           </div>
 
-          <!-- Your Tasting Rating Form -->
           <form onsubmit="handleSaveRating(event, ${dayNum})" class="mt-4 border-t border-slate-200 pt-4 space-y-3">
             <div class="flex items-center justify-between">
               <label class="text-xs font-bold uppercase text-slate-700">Your Rating (${escapeHtml(state.nickname)})</label>
@@ -775,7 +724,7 @@
               <div class="flex flex-wrap gap-1.5" id="tag-selector">
                 ${FLAVOR_TAGS.map(tag => {
                   const active = (myRating.tags || []).includes(tag);
-                  return `<button type="button" onclick="toggleFlavorTag(this, '${escapeHtml(tag)}')" class="tag-btn text-[11px] font-semibold px-2.5 py-1 rounded-full border transition ${active ? 'bg-holly-800 text-white border-holly-800' : 'bg-white text-slate-600 border-slate-300 hover:border-holly-700'}">${escapeHtml(tag)}</button>`;
+                  return `<button type="button" onclick="toggleFlavorTag(this)" class="tag-btn text-[11px] font-semibold px-2.5 py-1 rounded-full border transition ${active ? 'bg-holly-800 text-white border-holly-800' : 'bg-white text-slate-600 border-slate-300 hover:border-holly-700'}">${escapeHtml(tag)}</button>`;
                 }).join('')}
               </div>
             </div>
@@ -790,7 +739,6 @@
             </button>
           </form>
 
-          <!-- Friends' Reviews List -->
           <div class="mt-5 border-t border-slate-200 pt-3">
             <h4 class="text-xs font-bold uppercase text-slate-500 mb-2">Group Tasting Notes</h4>
             ${allRatings.length === 0
@@ -840,6 +788,12 @@
 
       if (!beerName) return;
 
+      // Merge with latest remote state before writing so concurrent reveals don't overwrite each other
+      const latestRemote = await fetchCloudRoom(state.roomCode, state.roomName);
+      if (latestRemote && latestRemote.doors) {
+        state.data.doors = { ...latestRemote.doors, ...state.data.doors };
+      }
+
       state.data.doors[String(dayNum)] = {
         beerName,
         brewery,
@@ -850,10 +804,10 @@
         ratings: {}
       };
 
-      await pushCloudRoom(state.blobId, state.data);
-      openDayModal(dayNum); // Immediately transition to rating view
+      await pushCloudRoom(state.data);
+      openDayModal(dayNum);
       render();
-      showToast(`Day ${dayNum} revealed to the group!`);
+      showToast(`Day ${dayNum} revealed & synced to cloud!`);
     }
 
     async function handleSaveRating(e, dayNum) {
@@ -862,6 +816,14 @@
       const note = document.getElementById('rating-note').value.trim();
       const tags = Array.from(document.querySelectorAll('#tag-selector .tag-btn.bg-holly-800'))
         .map(el => el.textContent.trim());
+
+      const latestRemote = await fetchCloudRoom(state.roomCode, state.roomName);
+      if (latestRemote && latestRemote.doors && latestRemote.doors[String(dayNum)]) {
+        state.data.doors[String(dayNum)].ratings = {
+          ...(latestRemote.doors[String(dayNum)].ratings || {}),
+          ...(state.data.doors[String(dayNum)].ratings || {})
+        };
+      }
 
       const door = state.data.doors[String(dayNum)];
       if (!door) return;
@@ -874,10 +836,10 @@
         updatedAt: new Date().toISOString()
       };
 
-      await pushCloudRoom(state.blobId, state.data);
+      await pushCloudRoom(state.data);
       openDayModal(dayNum);
       render();
-      showToast('Tasting score synced!');
+      showToast('Tasting score synced to cloud!');
     }
 
     // --- Render Views ---
@@ -886,8 +848,10 @@
       if (!el) return;
       if (state.syncStatus === 'syncing') {
         el.innerHTML = `<span class="w-2 h-2 rounded-full bg-gold-500 animate-ping"></span> Syncing...`;
+      } else if (state.syncStatus === 'offline') {
+        el.innerHTML = `<span class="w-2 h-2 rounded-full bg-berry-600"></span> Offline Cache`;
       } else {
-        el.innerHTML = `<span class="w-2 h-2 rounded-full bg-holly-700"></span> Match-Locked Live`;
+        el.innerHTML = `<span class="w-2 h-2 rounded-full bg-holly-700"></span> Cloud Live`;
       }
     }
 
@@ -907,7 +871,6 @@
               </p>
             </div>
 
-            <!-- Step 1: Nickname -->
             <div class="mt-6">
               <label class="block text-xs font-extrabold uppercase tracking-wider text-holly-900 mb-1.5">
                 1. Your Taproom Nickname
@@ -916,13 +879,11 @@
             </div>
 
             ${invite ? `
-              <!-- Direct Invite Unlock Mode -->
               <form onsubmit="handleJoinRoom(event)" class="mt-5 bg-holly-900/5 border border-holly-800/20 rounded-2xl p-4 space-y-3">
                 <div class="flex items-center gap-2 text-xs font-bold text-holly-900">
                   <i data-lucide="shield-check" class="w-4 h-4 text-holly-700"></i>
                   <span>Group Invite Detected — Match-Lock Pre-filled</span>
                 </div>
-                <input type="hidden" id="input-join-blob" value="${escapeHtml(invite.blobId || '')}" />
                 <div>
                   <label class="block text-[11px] font-bold uppercase text-slate-600 mb-1">Room / Party Name</label>
                   <input id="input-join-name" type="text" required value="${escapeHtml(invite.name)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm font-bold text-holly-900" />
@@ -936,7 +897,6 @@
                 </button>
               </form>
             ` : `
-              <!-- Create New Match-Locked Room -->
               <form onsubmit="handleCreateRoom(event)" class="mt-6 pt-5 border-t border-slate-200 space-y-3">
                 <div class="flex items-center justify-between">
                   <span class="text-xs font-extrabold uppercase tracking-wider text-holly-900">2A. Start New Locked Room</span>
@@ -948,7 +908,6 @@
                 </button>
               </form>
 
-              <!-- Join Existing Room (Requires BOTH 9-Digit Code + Exact Room Name) -->
               <form onsubmit="handleJoinRoom(event)" class="mt-6 pt-5 border-t border-slate-200 space-y-3">
                 <span class="block text-xs font-extrabold uppercase tracking-wider text-slate-700">2B. Unlock Existing Group Room</span>
                 <p class="text-[11px] text-slate-500">Both the <strong>9-Digit Code</strong> and exact <strong>Room Name</strong> must match to enter.</p>
@@ -1122,7 +1081,6 @@
     function renderCalendar() {
       return `
         <div>
-          <!-- Top Navigation & Match-Lock Status Bar -->
           <div class="bg-white border-2 border-slate-200 rounded-3xl p-4 shadow-sm">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -1135,12 +1093,15 @@
                     <i data-lucide="lock" class="w-3 h-3"></i> Code: ${escapeHtml(state.roomCode)}
                   </span>
                   <span id="sync-pill" class="inline-flex items-center gap-1.5 text-slate-600 font-semibold">
-                    <span class="w-2 h-2 rounded-full bg-holly-700"></span> Match-Locked Live
+                    <span class="w-2 h-2 rounded-full bg-holly-700"></span> Cloud Live
                   </span>
                 </div>
               </div>
 
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-1.5">
+                <button onclick="manualRefreshSync()" title="Force Sync Now" class="p-2 rounded-xl bg-snow-100 hover:bg-slate-200 text-holly-900 font-bold text-xs flex items-center gap-1">
+                  <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                </button>
                 <button onclick="copyInviteLink()" class="px-3.5 py-2 rounded-xl bg-berry-600 hover:bg-berry-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm">
                   <i data-lucide="share-2" class="w-3.5 h-3.5"></i> Invite Friends
                 </button>
@@ -1150,7 +1111,6 @@
               </div>
             </div>
 
-            <!-- Tabs -->
             <div class="grid grid-cols-3 gap-1.5 bg-snow-100 p-1 rounded-2xl mt-4">
               <button onclick="state.tab='doors'; render();" class="py-2 rounded-xl text-xs font-extrabold transition ${state.tab === 'doors' ? 'bg-holly-800 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
                 🎁 24 Doors
