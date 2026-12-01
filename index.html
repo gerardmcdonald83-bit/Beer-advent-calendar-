@@ -85,7 +85,7 @@
   <script>
     // ==========================================
     // BREWVENT 2026 - WINTER SNOW & HOLLY EDITION
-    // Firebase Realtime Database + Large Showcase Beer Photos
+    // Firebase Realtime Database + Half-Star Ratings + Compressed Photos
     // ==========================================
 
     const FIREBASE_DB_URL = 'https://brewvent-2026-default-rtdb.europe-west1.firebasedatabase.app';
@@ -182,6 +182,55 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;');
+    }
+
+    // Renders a row of 5 visual stars supporting full (1.0) and half (0.5) fills
+    function renderVisualStarsHtml(score, sizeClass = 'w-4 h-4') {
+      const val = Math.max(0, Math.min(5, Number(score) || 0));
+      let html = '<span class="inline-flex items-center gap-0.5 align-middle">';
+      for (let i = 1; i <= 5; i++) {
+        const fill = val >= i ? '100%' : (val >= i - 0.5 ? '50%' : '0%');
+        html += `
+          <span class="relative inline-block ${sizeClass} leading-none select-none">
+            <svg viewBox="0 0 24 24" class="w-full h-full text-slate-300 fill-current">
+              <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
+            </svg>
+            <span class="absolute inset-y-0 left-0 overflow-hidden" style="width:${fill};">
+              <svg viewBox="0 0 24 24" class="${sizeClass} text-gold-500 fill-current">
+                <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
+              </svg>
+            </span>
+          </span>
+        `;
+      }
+      html += '</span>';
+      return html;
+    }
+
+    // Renders interactive 5-star selector with left-half (.5) and right-half (1.0) tap zones
+    function renderHalfStarPicker(currentScore) {
+      const val = Number(currentScore) || 5;
+      let starsHtml = '';
+      for (let i = 1; i <= 5; i++) {
+        const leftVal = i - 0.5;
+        const rightVal = i;
+        const fill = val >= i ? '100%' : (val >= i - 0.5 ? '50%' : '0%');
+        starsHtml += `
+          <div class="relative w-8 h-8 select-none cursor-pointer transition transform active:scale-95" data-star-index="${i}">
+            <svg viewBox="0 0 24 24" class="w-8 h-8 text-slate-300 fill-current pointer-events-none">
+              <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
+            </svg>
+            <div class="star-fill-bar absolute inset-y-0 left-0 overflow-hidden pointer-events-none" style="width:${fill};">
+              <svg viewBox="0 0 24 24" class="w-8 h-8 text-gold-500 fill-current">
+                <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
+              </svg>
+            </div>
+            <button type="button" aria-label="Rate ${leftVal} stars" onclick="selectStar(${leftVal})" class="absolute inset-y-0 left-0 w-1/2 z-10"></button>
+            <button type="button" aria-label="Rate ${rightVal} stars" onclick="selectStar(${rightVal})" class="absolute inset-y-0 right-0 w-1/2 z-10"></button>
+          </div>
+        `;
+      }
+      return starsHtml;
     }
 
     async function computeMatchLockKey(code, name) {
@@ -925,6 +974,7 @@
       const ratingsObj = door.ratings || {};
       const safeMyKey = sanitizeFirebaseKey(state.nickname);
       const myRating = ratingsObj[safeMyKey] || ratingsObj[state.nickname] || { stars: 5, tags: [], note: '' };
+      const initialStars = Number(myRating.stars) || 5;
       const allRatings = Object.entries(ratingsObj).map(([k, r]) => [r.displayName || k, r]);
       const avgStars = allRatings.length
         ? (allRatings.reduce((acc, [, r]) => acc + Number(r.stars || 0), 0) / allRatings.length).toFixed(1)
@@ -972,14 +1022,22 @@
           </div>
 
           <form onsubmit="handleSaveRating(event, ${dayNum})" class="mt-4 border-t border-slate-200 pt-4 space-y-3">
-            <div class="flex items-center justify-between">
-              <label class="text-xs font-bold uppercase text-slate-700">Your Rating (${escapeHtml(state.nickname)})</label>
-              <div id="star-selector" class="flex items-center gap-1">
-                ${[1, 2, 3, 4, 5].map(n => `
-                  <button type="button" onclick="selectStar(${n})" data-star="${n}" class="star-btn text-2xl transition transform hover:scale-110 ${n <= myRating.stars ? 'text-gold-500' : 'text-slate-300'}">★</button>
-                `).join('')}
+            <div>
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <label class="block text-xs font-bold uppercase text-slate-700">Your Rating (${escapeHtml(state.nickname)})</label>
+                  <span class="text-[10px] text-slate-400">Tap left half of a star for .5</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <div id="star-selector" class="flex items-center gap-0.5">
+                    ${renderHalfStarPicker(initialStars)}
+                  </div>
+                  <span id="rating-stars-badge" class="min-w-[42px] text-center text-xs font-extrabold text-holly-900 bg-gold-400/30 px-2 py-1 rounded-lg">
+                    ${initialStars.toFixed(1)}★
+                  </span>
+                </div>
               </div>
-              <input type="hidden" id="rating-stars-val" value="${myRating.stars}" />
+              <input type="hidden" id="rating-stars-val" value="${initialStars}" />
             </div>
 
             <div>
@@ -1007,16 +1065,22 @@
             ${allRatings.length === 0
               ? `<p class="text-xs text-slate-400 italic">No ratings logged yet—be the first!</p>`
               : `<div class="space-y-2">
-                  ${allRatings.map(([user, r]) => `
-                    <div class="bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-xs">
-                      <div class="flex items-center justify-between font-bold text-slate-800">
-                        <span>${escapeHtml(user)}</span>
-                        <span class="text-gold-500">${'★'.repeat(r.stars)}<span class="text-slate-300">${'★'.repeat(5 - r.stars)}</span></span>
+                  ${allRatings.map(([user, r]) => {
+                    const scoreNum = Number(r.stars) || 0;
+                    return `
+                      <div class="bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-xs">
+                        <div class="flex items-center justify-between font-bold text-slate-800">
+                          <span>${escapeHtml(user)}</span>
+                          <span class="inline-flex items-center gap-1.5">
+                            ${renderVisualStarsHtml(scoreNum, 'w-3.5 h-3.5')}
+                            <span class="text-holly-900 font-extrabold">${scoreNum.toFixed(1)}</span>
+                          </span>
+                        </div>
+                        ${(r.tags && r.tags.length) ? `<div class="flex flex-wrap gap-1 mt-1">${r.tags.map(t => `<span class="bg-holly-800/10 text-holly-900 px-2 py-0.5 rounded-full text-[10px] font-semibold">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
+                        ${r.note ? `<p class="text-slate-600 mt-1">"${escapeHtml(r.note)}"</p>` : ''}
                       </div>
-                      ${(r.tags && r.tags.length) ? `<div class="flex flex-wrap gap-1 mt-1">${r.tags.map(t => `<span class="bg-holly-800/10 text-holly-900 px-2 py-0.5 rounded-full text-[10px] font-semibold">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
-                      ${r.note ? `<p class="text-slate-600 mt-1">"${escapeHtml(r.note)}"</p>` : ''}
-                    </div>
-                  `).join('')}
+                    `;
+                  }).join('')}
                 </div>`
             }
           </div>
@@ -1025,11 +1089,16 @@
     }
 
     function selectStar(val) {
-      document.getElementById('rating-stars-val').value = val;
-      document.querySelectorAll('.star-btn').forEach(btn => {
-        const s = Number(btn.getAttribute('data-star'));
-        btn.classList.toggle('text-gold-500', s <= val);
-        btn.classList.toggle('text-slate-300', s > val);
+      const numericVal = Number(val);
+      document.getElementById('rating-stars-val').value = numericVal;
+      const badge = document.getElementById('rating-stars-badge');
+      if (badge) badge.textContent = `${numericVal.toFixed(1)}★`;
+
+      document.querySelectorAll('#star-selector [data-star-index]').forEach(el => {
+        const idx = Number(el.getAttribute('data-star-index'));
+        const fillBar = el.querySelector('.star-fill-bar');
+        if (!fillBar) return;
+        fillBar.style.width = numericVal >= idx ? '100%' : (numericVal >= idx - 0.5 ? '50%' : '0%');
       });
     }
 
@@ -1107,7 +1176,7 @@
       await fbSetUserRating(state.roomKey, dayNum, state.nickname, ratingObj);
       openDayModal(dayNum);
       render();
-      showToast('Tasting score synced!');
+      showToast(`Saved ${stars.toFixed(1)}★ tasting score!`);
     }
 
     // --- Render Views ---
