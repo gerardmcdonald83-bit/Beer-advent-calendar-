@@ -85,7 +85,7 @@
   <script>
     // ==========================================
     // BREWVENT 2026 - WINTER SNOW & HOLLY EDITION
-    // Powered by Firebase Realtime Database + Optional Beer Image Thumbnails
+    // Firebase Realtime Database + On-Device Compressed Photo Upload
     // ==========================================
 
     const FIREBASE_DB_URL = 'https://brewvent-2026-default-rtdb.europe-west1.firebasedatabase.app';
@@ -112,6 +112,7 @@
       roomName: '',
       roomKey: '',
       selectedDay: null,
+      pendingCompressedDataUrl: '',
       syncStatus: 'idle',
       data: {
         roomCode: '',
@@ -163,10 +164,13 @@
       return (str || 'guest').trim().replace(/[.#$\[\]\/]/g, '_');
     }
 
-    function sanitizeImageUrl(url) {
-      const trimmed = (url || '').trim();
+    function sanitizeImageSrc(src) {
+      const trimmed = (src || '').trim();
       if (!trimmed) return '';
       if (/^https?:\/\//i.test(trimmed)) return trimmed;
+      if (/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(trimmed) && trimmed.length < 180000) {
+        return trimmed;
+      }
       return '';
     }
 
@@ -202,14 +206,89 @@
       }
     }
 
-    // --- Live Image Thumbnail Preview Handler ---
+    // --- On-Device Image Compression (420px max, ~25-40 KB JPEG) ---
+    function compressImageFile(file, maxDim = 420, quality = 0.68) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Could not read file'));
+        reader.onload = (ev) => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('Invalid image file'));
+          img.onload = () => {
+            let { width, height } = img;
+            if (width > maxDim || height > maxDim) {
+              if (width > height) {
+                height = Math.round((height * maxDim) / width);
+                width = maxDim;
+              } else {
+                width = Math.round((width * maxDim) / height);
+                height = maxDim;
+              }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(img, 0, 0, width, height);
+
+            let dataUrl = canvas.toDataURL('image/jpeg', quality);
+            // If still larger than ~65 KB, step down quality slightly
+            if (dataUrl.length > 90000) {
+              dataUrl = canvas.toDataURL('image/jpeg', 0.52);
+            }
+            const approxKb = Math.max(1, Math.round((dataUrl.length * 3) / 4 / 1024));
+            resolve({ dataUrl, approxKb });
+          };
+          img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function handlePhotoFileSelected(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+
+      const wrap = document.getElementById('image-preview-wrap');
+      const img = document.getElementById('image-preview-img');
+      const status = document.getElementById('image-preview-status');
+      const urlInput = document.getElementById('reveal-image-url');
+
+      if (urlInput) urlInput.value = '';
+      wrap.classList.remove('hidden');
+      img.classList.add('hidden');
+      status.textContent = 'Compressing photo...';
+      status.className = 'text-[11px] font-semibold text-slate-500';
+
+      try {
+        const { dataUrl, approxKb } = await compressImageFile(file);
+        state.pendingCompressedDataUrl = dataUrl;
+        img.onload = null;
+        img.onerror = null;
+        img.src = dataUrl;
+        img.classList.remove('hidden');
+        status.textContent = `Compressed & ready (${approxKb} KB) ✓`;
+        status.className = 'text-[11px] font-bold text-holly-700';
+      } catch (err) {
+        state.pendingCompressedDataUrl = '';
+        status.textContent = 'Could not process photo — try another image';
+        status.className = 'text-[11px] font-semibold text-berry-600';
+      }
+    }
+
     function handleImageUrlInput(val) {
       const wrap = document.getElementById('image-preview-wrap');
       const img = document.getElementById('image-preview-img');
       const status = document.getElementById('image-preview-status');
+      const fileInput = document.getElementById('reveal-photo-file');
       if (!wrap || !img || !status) return;
 
-      const cleanUrl = sanitizeImageUrl(val);
+      state.pendingCompressedDataUrl = '';
+      if (fileInput) fileInput.value = '';
+
+      const cleanUrl = sanitizeImageSrc(val);
       if (!cleanUrl) {
         wrap.classList.add('hidden');
         img.removeAttribute('src');
@@ -222,15 +301,27 @@
       status.className = 'text-[11px] font-semibold text-slate-500';
 
       img.onload = () => {
-        status.textContent = 'Thumbnail ready ✓';
+        status.textContent = 'Image link ready ✓';
         status.className = 'text-[11px] font-bold text-holly-700';
       };
       img.onerror = () => {
         img.classList.add('hidden');
-        status.textContent = 'Could not load image — check direct image URL';
+        status.textContent = 'Could not load image — check direct URL';
         status.className = 'text-[11px] font-semibold text-berry-600';
       };
       img.src = cleanUrl;
+    }
+
+    function clearSelectedPhoto() {
+      state.pendingCompressedDataUrl = '';
+      const wrap = document.getElementById('image-preview-wrap');
+      const img = document.getElementById('image-preview-img');
+      const fileInput = document.getElementById('reveal-photo-file');
+      const urlInput = document.getElementById('reveal-image-url');
+      if (fileInput) fileInput.value = '';
+      if (urlInput) urlInput.value = '';
+      if (img) img.removeAttribute('src');
+      if (wrap) wrap.classList.add('hidden');
     }
 
     // --- Firebase Realtime Database REST Operations ---
@@ -759,6 +850,7 @@
     // --- Actions: Unwrap & Rate Door ---
     function openDayModal(dayNum) {
       state.selectedDay = dayNum;
+      state.pendingCompressedDataUrl = '';
       const door = state.data.doors[String(dayNum)];
 
       if (!door) {
@@ -780,16 +872,16 @@
             <form onsubmit="handleRevealBeer(event, ${dayNum})" class="mt-4 space-y-3">
               <div>
                 <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Beer Name *</label>
-                <input id="reveal-beer-name" type="text" required placeholder="e.g., Festive Jingle IPA" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-holly-700" />
+                <input id="reveal-beer-name" type="text" required placeholder="e.g., Solstice" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-holly-700" />
               </div>
               <div class="grid grid-cols-2 gap-2.5">
                 <div>
                   <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Brewery</label>
-                  <input id="reveal-brewery" type="text" placeholder="e.g., Northern Monk" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-holly-700" />
+                  <input id="reveal-brewery" type="text" placeholder="e.g., Attic Brew Co." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-holly-700" />
                 </div>
                 <div>
                   <label class="block text-xs font-bold text-slate-700 uppercase mb-1">ABV %</label>
-                  <input id="reveal-abv" type="text" placeholder="e.g., 6.5%" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-holly-700" />
+                  <input id="reveal-abv" type="text" placeholder="e.g., 5.8%" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-holly-700" />
                 </div>
               </div>
               <div>
@@ -798,17 +890,31 @@
                   ${BEER_STYLES.map(s => `<option value="${s}">${s}</option>`).join('')}
                 </select>
               </div>
-              <div>
-                <label class="block text-xs font-bold text-slate-700 uppercase mb-1">
-                  Beer Image URL <span class="font-normal text-slate-400 normal-case">(Optional)</span>
+
+              <div class="bg-snow-100 border border-slate-200 rounded-2xl p-3 space-y-2">
+                <label class="block text-xs font-bold text-slate-700 uppercase">
+                  Beer Photo <span class="font-normal text-slate-400 normal-case">(Auto-compressed to ~30 KB)</span>
                 </label>
-                <input id="reveal-image-url" type="url" oninput="handleImageUrlInput(this.value)" placeholder="https://... (direct link to can/bottle photo)" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs focus:outline-none focus:border-holly-700" />
-                <div id="image-preview-wrap" class="hidden mt-2 p-2.5 rounded-xl bg-snow-100 border border-slate-200 flex items-center gap-3">
-                  <img id="image-preview-img" alt="Preview" class="w-12 h-12 rounded-lg object-cover bg-white border border-slate-200 shrink-0" />
-                  <span id="image-preview-status" class="text-[11px] font-semibold text-slate-500">Loading preview...</span>
+                <label class="cursor-pointer w-full py-2.5 px-3 rounded-xl bg-white hover:bg-slate-50 border border-dashed border-holly-800/40 text-holly-900 font-bold text-xs flex items-center justify-center gap-2 transition">
+                  <i data-lucide="camera" class="w-4 h-4 text-berry-600"></i>
+                  <span>Take Photo or Choose from Library</span>
+                  <input id="reveal-photo-file" type="file" accept="image/*" onchange="handlePhotoFileSelected(this)" class="hidden" />
+                </label>
+
+                <div class="text-center text-[10px] font-bold uppercase text-slate-400">— or paste image link —</div>
+
+                <input id="reveal-image-url" type="url" oninput="handleImageUrlInput(this.value)" placeholder="https://... (optional direct image URL)" class="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs focus:outline-none focus:border-holly-700" />
+
+                <div id="image-preview-wrap" class="hidden pt-1 flex items-center justify-between gap-2.5">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <img id="image-preview-img" alt="Preview" class="w-12 h-12 rounded-lg object-cover bg-white border border-slate-200 shrink-0" />
+                    <span id="image-preview-status" class="text-[11px] font-semibold text-slate-500 truncate">Loading...</span>
+                  </div>
+                  <button type="button" onclick="clearSelectedPhoto()" class="text-[11px] font-bold text-berry-600 hover:underline shrink-0">Remove</button>
                 </div>
               </div>
-              <button type="submit" class="mt-2 w-full py-3 rounded-xl bg-berry-600 hover:bg-berry-700 text-white font-bold text-sm shadow-md flex items-center justify-center gap-2">
+
+              <button id="btn-reveal-submit" type="submit" class="mt-2 w-full py-3 rounded-xl bg-berry-600 hover:bg-berry-700 text-white font-bold text-sm shadow-md flex items-center justify-center gap-2">
                 <i data-lucide="sparkles" class="w-4 h-4"></i> Reveal Beer to Group
               </button>
             </form>
@@ -824,7 +930,7 @@
       const avgStars = allRatings.length
         ? (allRatings.reduce((acc, [, r]) => acc + Number(r.stars || 0), 0) / allRatings.length).toFixed(1)
         : '—';
-      const cleanImg = sanitizeImageUrl(door.imageUrl);
+      const cleanImg = sanitizeImageSrc(door.imageUrl);
 
       openModal(`
         <div class="max-h-[82vh] overflow-y-auto pr-1">
@@ -942,9 +1048,17 @@
       const brewery = document.getElementById('reveal-brewery').value.trim();
       const abv = document.getElementById('reveal-abv').value.trim();
       const style = document.getElementById('reveal-style').value;
-      const imageUrl = sanitizeImageUrl(document.getElementById('reveal-image-url').value);
+      const typedUrl = sanitizeImageSrc(document.getElementById('reveal-image-url').value);
+      const imageUrl = state.pendingCompressedDataUrl || typedUrl;
 
       if (!beerName) return;
+
+      const btn = document.getElementById('btn-reveal-submit');
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Saving to Firebase...`;
+        lucide.createIcons();
+      }
 
       const doorObj = {
         beerName,
@@ -957,6 +1071,7 @@
         ratings: {}
       };
 
+      state.pendingCompressedDataUrl = '';
       state.data.doors[String(dayNum)] = doorObj;
       saveLocalCache(state.roomKey, state.data);
 
@@ -1087,7 +1202,7 @@
         const avg = ratings.length
           ? (ratings.reduce((a, b) => a + Number(b.stars || 0), 0) / ratings.length).toFixed(1)
           : null;
-        const cleanImg = entry ? sanitizeImageUrl(entry.imageUrl) : '';
+        const cleanImg = entry ? sanitizeImageSrc(entry.imageUrl) : '';
 
         if (isOpened) {
           cardsHtml += `
@@ -1163,7 +1278,7 @@
       return `
         <div class="space-y-2.5 mt-4">
           ${ranked.map((item, idx) => {
-            const cleanImg = sanitizeImageUrl(item.imageUrl);
+            const cleanImg = sanitizeImageSrc(item.imageUrl);
             return `
               <div onclick="openDayModal(${item.day})" class="cursor-pointer bg-white border border-slate-200 hover:border-holly-800 rounded-2xl p-4 flex items-center justify-between shadow-sm">
                 <div class="flex items-center gap-3 min-w-0">
